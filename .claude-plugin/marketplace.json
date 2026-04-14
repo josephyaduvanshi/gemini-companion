@@ -1,0 +1,21 @@
+{
+  "name": "gemini-companion",
+  "owner": {
+    "name": "josephyaduvanshi"
+  },
+  "metadata": {
+    "description": "Gemini CLI companion for Claude Code. Delegate rescues, investigations, and code reviews to the gemini CLI.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "gemini",
+      "description": "Use Gemini CLI from Claude Code to delegate investigation, implementation, and review tasks.",
+      "version": "1.0.0",
+      "author": {
+        "name": "Joseph Yaduvanshi"
+      },
+      "source": "./plugins/gemini"
+    }
+  ]
+}

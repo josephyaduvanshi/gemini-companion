@@ -1,0 +1,14 @@
+gemini-companion
+Copyright 2026 Joseph Yaduvanshi
+
+This product includes software derived from codex-plugin-cc:
+  https://github.com/openai/codex-plugin-cc
+  Copyright 2025 OpenAI
+  Licensed under the Apache License, Version 2.0
+
+A lot of the scaffolding here is lifted from that project: the state
+model, job tracking, command layout, skills, and most of the test
+harness. The CLI adapter in scripts/lib/gemini.mjs is rewritten from
+scratch to speak Gemini CLI's stream-json format instead of the Codex
+app-server JSON-RPC protocol, since Gemini has no persistent server
+subcommand.
