@@ -85,7 +85,7 @@ function printUsage() {
       "  node scripts/gemini-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--json]",
       "  node scripts/gemini-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>]",
       "  node scripts/gemini-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [focus text]",
-      "  node scripts/gemini-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|alias>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
+      "  node scripts/gemini-companion.mjs task|rescue [--background] [--wait] [--write] [--resume-last|--resume|--fresh] [--model <model|alias>] [--effort <none|minimal|low|medium|high|xhigh>] [prompt]",
       "  node scripts/gemini-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
       "  node scripts/gemini-companion.mjs result [job-id] [--json]",
       "  node scripts/gemini-companion.mjs cancel [job-id] [--json]",
@@ -142,6 +142,105 @@ function parseCommandInput(argv, config = {}) {
       ...(config.aliasMap ?? {})
     }
   });
+}
+
+// Pull `--include-dirs <path>[,<path>...]` (alias: `--include-directories`)
+// out of the raw argv. Supports both repeated flag occurrences AND
+// comma-separated lists, and removes the consumed tokens from argv so the
+// remaining flags can be handed to `parseCommandInput` unchanged.
+//
+// This lives outside `parseArgs` because that parser has no concept of
+// "repeatable value option" — the rest of the codebase only uses
+// single-value flags, and we don't want to change its contract.
+function extractIncludeDirs(argv) {
+  const dirs = [];
+  const remaining = [];
+  const FLAGS = new Set(["--include-dirs", "--include-directories"]);
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (typeof token !== "string") {
+      remaining.push(token);
+      continue;
+    }
+    const eqIdx = token.indexOf("=");
+    const head = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+    if (FLAGS.has(head)) {
+      let raw;
+      if (eqIdx >= 0) {
+        raw = token.slice(eqIdx + 1);
+      } else {
+        raw = argv[i + 1];
+        if (raw === undefined) {
+          throw new Error(`Missing value for ${head}`);
+        }
+        i += 1;
+      }
+      for (const part of String(raw).split(",")) {
+        const trimmed = part.trim();
+        if (trimmed) dirs.push(trimmed);
+      }
+      continue;
+    }
+    remaining.push(token);
+  }
+  // De-dupe while preserving order.
+  const seen = new Set();
+  const deduped = [];
+  for (const d of dirs) {
+    if (seen.has(d)) continue;
+    seen.add(d);
+    deduped.push(d);
+  }
+  return { includeDirs: deduped, remaining };
+}
+
+// Detect absolute paths in the user's prompt that plainly live outside
+// `cwd`. Used to warn Gemini via a system-prompt addendum when the user
+// did not pass `--include-dirs` — so Gemini is less likely to silently
+// redirect the write into `~/.gemini/tmp/<workspace>/`.
+function findOutsideCwdPathHints(prompt, cwd) {
+  if (typeof prompt !== "string" || !prompt) return [];
+  // Match POSIX absolute paths and `~/...` paths. We do NOT try to handle
+  // Windows drive letters — the rest of the companion assumes POSIX.
+  const matches = prompt.match(/(?:(?<=^)|(?<=[\s"'`(<]))(?:~\/[^\s"'`)<>]+|\/[^\s"'`)<>]+)/g);
+  if (!matches) return [];
+  const home = process.env.HOME ?? "";
+  const resolvedCwd = path.resolve(cwd);
+  const hits = [];
+  const seen = new Set();
+  for (const raw of matches) {
+    let candidate = raw;
+    if (candidate.startsWith("~/")) {
+      if (!home) continue;
+      candidate = path.join(home, candidate.slice(2));
+    }
+    if (!path.isAbsolute(candidate)) continue;
+    // Ignore things that look like flags or URLs.
+    const resolved = path.resolve(candidate);
+    const rel = path.relative(resolvedCwd, resolved);
+    const isInside = rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    if (isInside) continue;
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    hits.push(resolved);
+  }
+  return hits;
+}
+
+// Build the defensive system-prompt note used when the user's prompt
+// references absolute paths outside `cwd` but did not pass
+// `--include-dirs`. Without this, Gemini's write_file tool silently
+// redirects writes into `~/.gemini/tmp/<workspace>/` — users think the
+// write "didn't happen".
+function buildOutsideCwdAddendum(cwd, outsidePaths) {
+  const list = outsidePaths.map((p) => `  - ${p}`).join("\n");
+  return [
+    `Write files only under: ${cwd}.`,
+    `If you need to write elsewhere (e.g. ${outsidePaths[0]}), do NOT attempt the write.`,
+    "Instead, list the required absolute paths in your final answer so the caller can re-run with `--include-dirs <parent>`.",
+    "Paths the user mentioned that appear to be outside the workspace:",
+    list
+  ].join("\n");
 }
 
 function resolveCommandCwd(options = {}) {
@@ -391,8 +490,17 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId }) {
-  return { cwd, model, effort, prompt, write, resumeLast, jobId };
+function buildTaskRequest({ cwd, model, effort, prompt, write, resumeLast, jobId, includeDirs }) {
+  return {
+    cwd,
+    model,
+    effort,
+    prompt,
+    write,
+    resumeLast,
+    jobId,
+    includeDirs: Array.isArray(includeDirs) ? includeDirs : []
+  };
 }
 
 function readTaskPrompt(cwd, options, positionals) {
@@ -465,12 +573,31 @@ async function executeTaskRun(request) {
     throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
   }
 
+  const includeDirs = Array.isArray(request.includeDirs) ? request.includeDirs : [];
+
+  // Defensive: if the user's prompt names absolute paths outside `cwd` and
+  // they did NOT pass --include-dirs, prepend a system-prompt note so
+  // Gemini surfaces the required paths instead of silently redirecting
+  // writes to `~/.gemini/tmp/<workspace>/`.
+  let appendSystemPrompt = request.appendSystemPrompt;
+  if (request.write && includeDirs.length === 0 && request.prompt) {
+    const outside = findOutsideCwdPathHints(request.prompt, workspaceRoot);
+    if (outside.length > 0) {
+      const note = buildOutsideCwdAddendum(workspaceRoot, outside);
+      appendSystemPrompt = appendSystemPrompt
+        ? `${note}\n\n${appendSystemPrompt}`
+        : note;
+    }
+  }
+
   const result = await runGeminiTurn(workspaceRoot, {
     resumeThreadId,
     prompt: request.prompt || (resumeThreadId ? DEFAULT_CONTINUE_PROMPT : ""),
     model: request.model,
     effort: request.effort,
     sandbox: request.write ? "workspace-write" : "read-only",
+    includeDirs,
+    appendSystemPrompt,
     onProgress: request.onProgress,
     onSpawn: request.onSpawn,
     onTempPaths: request.onTempPaths
@@ -532,7 +659,10 @@ function spawnDetachedTaskWorker(cwd, jobId) {
   return child;
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
+// Persist the queued record, then spawn the detached worker. Shared by
+// task/review/adversarial-review background paths — the worker
+// dispatches on storedJob.kind to run the right flow.
+function enqueueBackgroundJob(cwd, job, request) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, "Queued for background execution.");
 
@@ -574,6 +704,9 @@ function enqueueBackgroundTask(cwd, job, request) {
   };
 }
 
+// Legacy name kept for any callers that still reach in by this spelling.
+const enqueueBackgroundTask = enqueueBackgroundJob;
+
 function renderQueuedTaskLaunch(payload) {
   return `${payload.title} started in the background as ${payload.jobId}. Check /gemini:status ${payload.jobId} for progress.\n`;
 }
@@ -603,21 +736,42 @@ async function handleTaskWorker(argv) {
     { ...storedJob, workspaceRoot },
     { logFile: storedJob.logFile ?? null }
   );
+
+  const kind = storedJob.kind ?? "task";
+  const runner = () => {
+    if (kind === "review" || kind === "adversarial-review") {
+      return executeReviewRun({
+        ...request,
+        reviewName:
+          request.reviewName ??
+          (kind === "adversarial-review" ? "Adversarial Review" : "Review"),
+        onProgress: progress,
+        onSpawn: recordSpawnedPid(workspaceRoot, options["job-id"])
+      });
+    }
+    return executeTaskRun({
+      ...request,
+      onProgress: progress,
+      onSpawn: recordSpawnedPid(workspaceRoot, options["job-id"]),
+      onTempPaths: recordTempPaths(workspaceRoot, options["job-id"])
+    });
+  };
+
   await runTrackedJob(
     { ...storedJob, workspaceRoot, logFile },
-    () =>
-      executeTaskRun({
-        ...request,
-        onProgress: progress,
-        onSpawn: recordSpawnedPid(workspaceRoot, options["job-id"]),
-        onTempPaths: recordTempPaths(workspaceRoot, options["job-id"])
-      }),
+    runner,
     { logFile }
   );
 }
 
 async function handleTask(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
+  // Extract --include-dirs / --include-directories first — the generic
+  // parseArgs has no repeatable-value-option concept, so we pre-strip
+  // those tokens and hand the rest to parseCommandInput.
+  const normalized = normalizeArgv(argv);
+  const { includeDirs, remaining } = extractIncludeDirs(normalized);
+
+  const { options, positionals } = parseCommandInput(remaining, {
     valueOptions: ["model", "effort", "cwd", "prompt-file"],
     booleanOptions: [
       "json",
@@ -626,6 +780,11 @@ async function handleTask(argv) {
       "resume",
       "fresh",
       "background",
+      // `--wait` is accepted (no-op, foreground is already the default
+      // when --background isn't set) purely so it is stripped from
+      // positionals. Without this, `task --wait "do X"` would
+      // concatenate the literal token `--wait` into the prompt.
+      "wait",
       "allow-external-resume"
     ],
     aliasMap: { m: "model" }
@@ -646,11 +805,13 @@ async function handleTask(argv) {
   const allowExternalResume = Boolean(options["allow-external-resume"]);
   const taskMetadata = buildTaskRunMetadata({ prompt, resumeLast });
 
+  const hasPrompt = Boolean(prompt && String(prompt).trim());
+  if (!hasPrompt && !resumeLast) {
+    throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
+  }
+
   if (options.background) {
     ensureGeminiAvailable(cwd);
-    if (!prompt && !resumeLast) {
-      throw new Error("Provide a prompt, a prompt file, piped stdin, or use --resume-last.");
-    }
 
     const job = buildTaskJob(workspaceRoot, taskMetadata, write);
     const request = {
@@ -661,11 +822,12 @@ async function handleTask(argv) {
         prompt,
         write,
         resumeLast,
-        jobId: job.id
+        jobId: job.id,
+        includeDirs
       }),
       allowExternalResume
     };
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload } = enqueueBackgroundJob(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
@@ -683,6 +845,7 @@ async function handleTask(argv) {
         resumeLast,
         allowExternalResume,
         jobId: job.id,
+        includeDirs,
         onProgress: progress,
         onSpawn: recordSpawnedPid(workspaceRoot, job.id),
         onTempPaths: recordTempPaths(workspaceRoot, job.id)
@@ -749,6 +912,7 @@ async function executeReviewRun(request) {
       model: request.model,
       targetHint: buildNativeReviewTargetHint(target),
       context,
+      includeDirs: Array.isArray(request.includeDirs) ? request.includeDirs : [],
       onProgress: request.onProgress,
       onSpawn: request.onSpawn
     });
@@ -797,6 +961,7 @@ async function executeReviewRun(request) {
     model: request.model,
     sandbox: "read-only",
     outputSchema,
+    includeDirs: Array.isArray(request.includeDirs) ? request.includeDirs : [],
     onProgress: request.onProgress,
     onSpawn: request.onSpawn
   });
@@ -850,7 +1015,9 @@ async function executeReviewRun(request) {
 }
 
 async function handleReviewCommand(argv, config) {
-  const { options, positionals } = parseCommandInput(argv, {
+  const normalized = normalizeArgv(argv);
+  const { includeDirs, remaining } = extractIncludeDirs(normalized);
+  const { options, positionals } = parseCommandInput(remaining, {
     valueOptions: ["base", "scope", "model", "cwd"],
     booleanOptions: ["json", "background", "wait"],
     aliasMap: { m: "model" }
@@ -875,6 +1042,23 @@ async function handleReviewCommand(argv, config) {
     jobClass: "review",
     summary: metadata.summary
   });
+
+  if (options.background) {
+    ensureGeminiAvailable(cwd);
+    const request = {
+      cwd,
+      base: options.base,
+      scope: options.scope,
+      model,
+      focusText,
+      reviewName: config.reviewName,
+      includeDirs
+    };
+    const { payload } = enqueueBackgroundJob(cwd, job, request);
+    outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
+    return;
+  }
+
   await runForegroundCommand(
     job,
     (progress) =>
@@ -885,6 +1069,7 @@ async function handleReviewCommand(argv, config) {
         model,
         focusText,
         reviewName: config.reviewName,
+        includeDirs,
         onProgress: progress,
         onSpawn: recordSpawnedPid(workspaceRoot, job.id)
       }),
@@ -1054,6 +1239,16 @@ async function handleCancel(argv) {
   }
 
   const completedAt = nowIso();
+  // If cancel fires mid-stream before a result envelope was seen, any
+  // partial finalMessage we captured (often a JSON fragment like `},`)
+  // would end up as the stored summary — which renders as noise in
+  // status/listing output. Prefer a clean placeholder, falling back to
+  // the job's original prompt excerpt if present.
+  const cleanCancelSummary =
+    (typeof existing.summary === "string" && existing.summary.trim() && existing.summary) ||
+    (typeof job.summary === "string" && job.summary.trim() && job.summary) ||
+    "Cancelled by user.";
+
   const nextJob = {
     ...job,
     status: "cancelled",
@@ -1061,6 +1256,7 @@ async function handleCancel(argv) {
     pid: null,
     completedAt,
     errorMessage: "Cancelled by user.",
+    summary: cleanCancelSummary,
     // Clear the persisted temp paths — they're gone now, and leaving
     // stale entries around invites double-rm surprises if the job id
     // gets reused via status-reap.
@@ -1078,6 +1274,7 @@ async function handleCancel(argv) {
     phase: "cancelled",
     pid: null,
     errorMessage: "Cancelled by user.",
+    summary: cleanCancelSummary,
     completedAt,
     tempPaths: []
   });
@@ -1113,6 +1310,7 @@ async function main() {
       await handleReviewCommand(argv, { reviewName: "Adversarial Review" });
       break;
     case "task":
+    case "rescue":
       await handleTask(argv);
       break;
     case "task-worker":

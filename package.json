@@ -1,6 +1,6 @@
 {
   "name": "gemini-companion",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Gemini CLI companion for Claude Code. Delegate rescues and code reviews to the gemini CLI from inside your Claude Code session.",

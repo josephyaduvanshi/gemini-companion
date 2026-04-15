@@ -1,9 +1,20 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Gemini rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh] [--model <model|alias>] [--effort <none|minimal|low|medium|high|xhigh>] [what Gemini should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh] [--model <model|alias>] [--effort <none|minimal|low|medium|high|xhigh>] [--include-dirs <path>[,<path>...]] [what Gemini should investigate, solve, or continue]"
 context: fork
 allowed-tools: Bash(node:*), AskUserQuestion
 ---
+
+Flags:
+
+- `--include-dirs <path>[,<path>...]` — expand Gemini's write sandbox beyond `cwd`. Required if you ask Gemini to write files outside the current workspace. Without this, Gemini silently redirects writes to `~/.gemini/tmp/<workspace>/`. May be comma-separated or repeated.
+
+Example:
+
+```
+/gemini:rescue --include-dirs /tmp,/Users/me/output draft a research doc at /tmp/research.md
+```
+
 
 Route this request to the `gemini:gemini-rescue` subagent.
 The final user-visible response must be Gemini's output verbatim.

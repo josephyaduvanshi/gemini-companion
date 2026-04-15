@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Gemini CLI companion for Claude Code. Delegate rescues, investigations, and code reviews to the gemini CLI.",
-    "version": "1.0.0"
+    "version": "1.0.1"
   },
   "plugins": [
     {
       "name": "gemini",
       "description": "Use Gemini CLI from Claude Code to delegate investigation, implementation, and review tasks.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": {
         "name": "Joseph Yaduvanshi"
       },

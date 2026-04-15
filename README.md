@@ -214,6 +214,16 @@ Claude will pick up the cue and route through the subagent.
 - `--model <alias>` — `pro`, `flash`, `flash-lite`, or any model string your gemini install knows
 - `--effort <level>` — `none`, `minimal`, `low`, `medium`, `high`, `xhigh` (details [below](#the---effort-flag-how-it-actually-works))
 - `--resume` / `--fresh` — continue the latest Gemini session for this repo, or start a new one
+- `--include-dirs <path>[,<path>...]` — expand Gemini's write sandbox beyond `cwd`
+
+> [!WARNING]
+> **Writing outside the workspace needs `--include-dirs`.** Gemini CLI sandboxes `write_file` to the workspace `cwd`, even in `--approval-mode yolo`. If you ask Gemini to write `/tmp/foo.md` while running from `/home/me/project`, Gemini silently redirects the write to `~/.gemini/tmp/<workspace>/foo.md` and the file never appears at the requested path. Pass `--include-dirs <parent>` to expand the sandbox. Example:
+>
+> ```
+> /gemini:rescue --include-dirs /tmp,/Users/me/output draft a research doc at /tmp/research.md
+> ```
+>
+> The `gemini-rescue` subagent also tries to detect outside-of-cwd paths in your request and add `--include-dirs` automatically — but relying on that is not as reliable as being explicit.
 
 > [!NOTE]
 > Rescues can take a while depending on the model and the task. If the job looks open-ended, prefer `--background` and check back with `/gemini:status`.

@@ -444,6 +444,20 @@ function maybeUninstallSignalHandlers() {
 
 // ---------- Turn execution ----------
 
+/**
+ * Build the argv list for spawning the Gemini CLI.
+ *
+ * Supported options (non-exhaustive):
+ *   - sandbox: "workspace-write" | "read-only"
+ *   - resumeThreadId: string
+ *   - model: string
+ *   - includeDirs: string[] — expand Gemini's write sandbox beyond cwd.
+ *       Emitted as `--include-directories <a>,<b>`. Required when the
+ *       prompt asks Gemini to write files outside the workspace cwd;
+ *       without it, Gemini silently redirects writes to
+ *       `~/.gemini/tmp/<workspace>/` even in yolo mode.
+ *   - extraArgs: string[]
+ */
 function buildGeminiArgs(options = {}) {
   const args = ["--output-format", "stream-json"];
 
@@ -465,6 +479,23 @@ function buildGeminiArgs(options = {}) {
 
   if (options.model) {
     args.push("--model", String(options.model));
+  }
+
+  if (Array.isArray(options.includeDirs) && options.includeDirs.length > 0) {
+    // Gemini accepts a comma-separated list on --include-directories.
+    // De-dupe and drop empties so callers can pass raw user input.
+    const cleaned = [];
+    const seen = new Set();
+    for (const entry of options.includeDirs) {
+      if (typeof entry !== "string") continue;
+      const trimmed = entry.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+    if (cleaned.length > 0) {
+      args.push("--include-directories", cleaned.join(","));
+    }
   }
 
   if (Array.isArray(options.extraArgs)) {
@@ -498,6 +529,34 @@ function extractTouchedFilesFromToolInput(toolName, input) {
   return candidates;
 }
 
+// Strip stray `[Thought: ...]` / `[Thinking: ...]` markers that Gemini
+// can inline in assistant text on resumed turns. These should never
+// have leaked out of the thought channel in the first place — strip
+// defensively so they don't render to the user.
+const THOUGHT_MARKER_RE = /\[Thought(?:ing)?:\s*[^\]]*\]\s*/gi;
+export function stripThoughtMarkers(text) {
+  if (typeof text !== "string" || !text) return text;
+  return text.replace(THOUGHT_MARKER_RE, "");
+}
+
+// Scan the stderr buffer for upstream error signals (429 / quota /
+// RESOURCE_EXHAUSTED / rate limit) and return the first matching line,
+// truncated. Helps surface actionable detail that would otherwise be
+// lost because the JSON result envelope only carries a generic message.
+export function extractUpstreamErrorSignalFromStderr(stderr) {
+  if (typeof stderr !== "string" || !stderr) return null;
+  const lines = stderr.split(/\r?\n/);
+  const re = /\b(429|RESOURCE_EXHAUSTED|QUOTA|rate[- ]?limit)/i;
+  for (const raw of lines) {
+    if (re.test(raw)) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      return trimmed.length > 200 ? `${trimmed.slice(0, 197)}...` : trimmed;
+    }
+  }
+  return null;
+}
+
 function handleStreamEvent(event, state, onProgress) {
   const type = event?.type;
   if (!type) return;
@@ -523,7 +582,14 @@ function handleStreamEvent(event, state, onProgress) {
       // Gemini also echoes the user prompt back as a message; ignore it.
       return;
     }
-    const content = typeof event.content === "string" ? event.content : "";
+    // Skip thought-only chunks outright. On resumed turns Gemini can
+    // flag chunks with `thought: true` (or synthesize the literal
+    // `[Thought: true]` marker inline). Without this, the marker text
+    // ends up concatenated into finalMessage and renders to the user.
+    if (event.thought === true) return;
+    const rawContent = typeof event.content === "string" ? event.content : "";
+    if (!rawContent) return;
+    const content = stripThoughtMarkers(rawContent);
     if (!content) return;
     if (event.delta === true) {
       // Streaming chunk — accumulate.
@@ -593,7 +659,33 @@ function handleStreamEvent(event, state, onProgress) {
   }
 
   if (type === "error") {
-    const message = typeof event.message === "string" ? event.message : "Gemini emitted an error event.";
+    // Gemini emits a range of shapes for error events — sometimes a
+    // string `message`, sometimes a nested `{ error: { type, message } }`.
+    // Extract as much structured detail as possible so users see
+    // RESOURCE_EXHAUSTED / 429 / quota signals instead of a flat
+    // "Gemini emitted an error event." placeholder.
+    const parts = [];
+    if (typeof event.message === "string" && event.message) {
+      parts.push(event.message);
+    }
+    if (event.error && typeof event.error === "object") {
+      if (typeof event.error.message === "string" && event.error.message && !parts.includes(event.error.message)) {
+        parts.push(event.error.message);
+      }
+      if (typeof event.error.type === "string" && event.error.type) {
+        parts.push(`[${event.error.type}]`);
+      }
+      if (typeof event.error.code === "string" && event.error.code) {
+        parts.push(`(${event.error.code})`);
+      }
+    } else if (typeof event.error === "string" && event.error) {
+      parts.push(event.error);
+    }
+    let message = parts.length > 0 ? parts.join(" ") : "Gemini emitted an error event.";
+    const stderrSignal = extractUpstreamErrorSignalFromStderr(state.stderrBuffer);
+    if (stderrSignal) {
+      message = `${message} — ${stderrSignal}`;
+    }
     state.error = new Error(message);
     state.resultStatus = "error";
     onProgress?.({
@@ -612,10 +704,30 @@ function handleStreamEvent(event, state, onProgress) {
     state.durationMs = stats?.duration_ms ?? null;
 
     if (event.status === "error") {
-      const detail =
-        (typeof event.message === "string" && event.message) ||
-        (typeof event.error === "string" && event.error) ||
-        "Gemini returned an error.";
+      let detail;
+      if (typeof event.message === "string" && event.message) {
+        detail = event.message;
+      } else if (event.error && typeof event.error === "object") {
+        const parts = [];
+        if (typeof event.error.message === "string" && event.error.message) {
+          parts.push(event.error.message);
+        }
+        if (typeof event.error.type === "string" && event.error.type) {
+          parts.push(`[${event.error.type}]`);
+        }
+        if (typeof event.error.code === "string" && event.error.code) {
+          parts.push(`(${event.error.code})`);
+        }
+        detail = parts.length > 0 ? parts.join(" ") : "Gemini returned an error.";
+      } else if (typeof event.error === "string" && event.error) {
+        detail = event.error;
+      } else {
+        detail = "Gemini returned an error.";
+      }
+      const stderrSignal = extractUpstreamErrorSignalFromStderr(state.stderrBuffer);
+      if (stderrSignal) {
+        detail = `${detail} — ${stderrSignal}`;
+      }
       state.resultStatus = "error";
       if (!state.error) state.error = new Error(String(detail));
       onProgress?.({
@@ -671,7 +783,9 @@ function toTurnResult(state, exitCode) {
     status = 1;
   }
   if (!state.resultEnvelopeSeen && !state.finalMessage && state.stderrBuffer.trim() && !state.error) {
-    state.error = new Error(state.stderrBuffer.trim().split("\n").slice(-5).join("\n"));
+    const signal = extractUpstreamErrorSignalFromStderr(state.stderrBuffer);
+    const tail = state.stderrBuffer.trim().split("\n").slice(-5).join("\n");
+    state.error = new Error(signal ? `${signal}\n${tail}` : tail);
     status = 1;
   }
   // A graceful exit with no `result` envelope means the stream was

@@ -282,6 +282,72 @@ test("runGeminiTurn: cancellation via onSpawn killing the child resolves with st
   assert.equal(result.status, 1, `expected cancelled run to surface as status=1, stderr=${result.stderr}`);
 });
 
+test("runGeminiTurn: includeDirs flows through to --include-directories arg (single path)", async () => {
+  const { binPath } = installFakeGemini();
+  const dump = newDumpPath();
+  const cwd = freshCwd();
+  await runGeminiTurn(cwd, {
+    prompt: "write /tmp/foo.md",
+    includeDirs: ["/tmp"],
+    env: {
+      ...process.env,
+      GEMINI_BIN: binPath,
+      FAKE_GEMINI_DUMP_ARGS: dump
+    }
+  });
+
+  const dumped = readDump(dump);
+  const idx = dumped.args.indexOf("--include-directories");
+  assert.notEqual(
+    idx,
+    -1,
+    `expected --include-directories in args, got ${dumped.args.join(" ")}`
+  );
+  assert.equal(dumped.args[idx + 1], "/tmp");
+});
+
+test("runGeminiTurn: includeDirs with multiple paths joins as comma-separated list", async () => {
+  const { binPath } = installFakeGemini();
+  const dump = newDumpPath();
+  const cwd = freshCwd();
+  await runGeminiTurn(cwd, {
+    prompt: "write files",
+    includeDirs: ["/tmp", "/var/log", "/tmp"], // duplicate to verify de-dupe
+    env: {
+      ...process.env,
+      GEMINI_BIN: binPath,
+      FAKE_GEMINI_DUMP_ARGS: dump
+    }
+  });
+
+  const dumped = readDump(dump);
+  const idx = dumped.args.indexOf("--include-directories");
+  assert.notEqual(idx, -1, `expected --include-directories in args, got ${dumped.args.join(" ")}`);
+  assert.equal(dumped.args[idx + 1], "/tmp,/var/log");
+});
+
+test("runGeminiTurn: empty includeDirs list does NOT emit --include-directories", async () => {
+  const { binPath } = installFakeGemini();
+  const dump = newDumpPath();
+  const cwd = freshCwd();
+  await runGeminiTurn(cwd, {
+    prompt: "no extra dirs",
+    includeDirs: [],
+    env: {
+      ...process.env,
+      GEMINI_BIN: binPath,
+      FAKE_GEMINI_DUMP_ARGS: dump
+    }
+  });
+
+  const dumped = readDump(dump);
+  assert.equal(
+    dumped.args.indexOf("--include-directories"),
+    -1,
+    `did not expect --include-directories in args, got ${dumped.args.join(" ")}`
+  );
+});
+
 test("runGeminiTurn: stats parsing populates durationMs and usage", async () => {
   const { binPath } = installFakeGemini();
   const cwd = freshCwd();
